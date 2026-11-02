@@ -324,6 +324,9 @@ class WingPanel:
         obj.addProperty("App::PropertyLink","TrailingEdge","WingEdges",QtCore.QT_TRANSLATE_NOOP("App::Property","Select the trailing edge of the panel, line or Spline")).TrailingEdge=_traillingedge
 
 
+        # twist(f) = Twist + TipTwist * f (f: 0 root -> 1 tip), right-hand
+        # about the rib normal (+Y), airPlaneCavity's sign: negative
+        # TipTwist = washout.  Dihedral unimplemented (tutorials/wing-panel.md).
         obj.addProperty("App::PropertyAngle","TipTwist","Design",QtCore.QT_TRANSLATE_NOOP("App::Property","Tip Twist")).TipTwist=_tipTwist
         obj.addProperty("App::PropertyAngle","Dihedral","Design",QtCore.QT_TRANSLATE_NOOP("App::Property","Dihedral")).Dihedral=_dihedral
         #obj.addProperty("App::PropertyLinkList","Ribs","WingPanel",QtCore.QT_TRANSLATE_NOOP("App::Property","list of ribs")).Ribs=[]
@@ -349,12 +352,36 @@ class WingPanel:
         obj.Proxy = self
 
 
+    def __getstate__(self):
+        # FreeCAD >=1.x stores this as JSON; a link in it (obj) breaks the
+        # save outright - that is how pre-hook docs ended up with empty state.
+        return {'extract': getattr(self, 'extract', False)}
+
+    def __setstate__(self, state):
+        # Restore never runs __init__; for docs saved before these hooks
+        # existed the state was empty and FreeCAD skips this call entirely,
+        # so nothing here may be assumed to have run (see _adopt).
+        if state:
+            self.__dict__.update(state)
+        self.obj = None
+        self.doScaleXYZ = []
+        self.doScaleXYZsum = [False, False, False]
+
+    def _adopt(self, obj):
+        # re-link the feature after a restore.  getattr, not `self.obj`:
+        # an old-format restore never reached __setstate__, so obj is
+        # MISSING (not None) and plain access is the GUI AttributeError.
+        if getattr(self, 'obj', None) is None:
+            self.obj = obj
+
     def onChanged(self, obj, prop):
         '''Do something when a property has changed'''
         FreeCAD.Console.PrintMessage("******* onChanged routine *********************\n"+" Change property: " + str(prop) + "\n")
+        # a restored proxy may carry no attributes at all; adopt before the rib wipe
+        self._adopt(obj)
         proplist = ["Base", "Hullcurves",
                     "Axis", "Items", "OffsetStart",
-                    "OffsetEnd", "Twist", "Surface",
+                    "OffsetEnd", "Twist", "TipTwist", "Surface",
                     "Solid",
                     "LeadingEdge", "TrailingEdge"
                     ,"DistributionReverse"] #,"Ribs"
@@ -364,13 +391,12 @@ class WingPanel:
                 return
 
         if prop in proplist:
-             if obj.Items!=len(obj.Ribs):
-                 print("Need to delete and recreate all Ribs")
-                 if len(obj.Ribs)>0 : self.deleteAllRib(obj)
-                 self.execute(obj,False)
-             else :
-                 print("Just need an update of all Ribs")
-                 self.execute(obj,True)
+             # No count check: the old "update" branch left ribs at their old
+             # stations (dead updateRib calls), so every tracked change wipes
+             # and rebuilds; plain recomputes re-skin via execute()'s forcing.
+             print("Need to delete and recreate all Ribs")
+             if len(obj.Ribs)>0 : self.deleteAllRib(obj)
+             self.execute(obj,False)
 
 
     def createLeadingEdge(self, obj):
@@ -387,14 +413,15 @@ class WingPanel:
         #__license__ = "LGPL 2.1"
         #
         #----------------------------------------------------------------------
-    def createRib(self, obj,chord, posvec,direction, rotaxis, angle):
-        #basebbox = obj.RootRib.Shape.BoundBox,basepl = obj.RootRib.Placement, print("Create Rib new release")
-
-        #bbox = CurvedShapes.boundbox_from_intersect(obj.Hullcurves, posvec, direction, self.doScaleXYZ)
+    def createRib(self, obj,chord, posvec,direction, rotaxis, angle, twist=0.0):
         FreeCAD.Console.PrintMessage("------------ createRib ------------\n")
-        #if not bbox:
-        #      FreeCAD.Console.PrintMessage("------------ not bbox ------------\n")
-        #          return None
+        if _minRibChord > chord:
+            # a collapsed section poisons lofts/cavity downstream - refuse at source
+            FreeCAD.Console.PrintWarning(
+                "  Rib skipped : computed chord %.3g mm is below the %.3g mm"
+                " minimum - check the hull curves and offsets.\n"
+                % (chord, _minRibChord))
+            return None
         _rib=FreeCAD.ActiveDocument.addObject("Part::FeaturePython","Rib")
         #calcul du facteur d'échelle de la nervure
         #x,y,z,scalex,scaley,scalez=scaleByBoundbox2(obj.Base.Shape, bbox, self.doScaleXYZsum )
@@ -423,7 +450,7 @@ class WingPanel:
                     obj.Base.splitSpline)
 
         else :
-            WingRib(_rib,obj.Base.RibProfil,
+            WingRib(_rib,obj.Base.NacaProfil or obj.Base.RibProfil,
                     True,
                     obj.Base.NacaNbrPoint,
                     chord,
@@ -436,31 +463,23 @@ class WingPanel:
                     obj.Base.splitSpline)
             #obj.addProperty("App::PropertyString","NacaProfil","NacaProfil",QtCore.QT_TRANSLATE_NOOP("App::Property","Naca Profil")).NacaProfil=""
 
-        ViewProviderWingRib(_rib.ViewObject)
-        return _rib
+        if abs(twist) > 1e-9:
+            # rib-plane rotation: about local +Y (section plane is local XZ),
+            # right-multiplied after the alignment rotation, hinged at the LE.
+            # Placement only; Coordinates keeps the untwisted unit chord.
+            _rib.Placement = FreeCAD.Placement(
+                _rib.Placement.Base,
+                _rib.Placement.Rotation.multiply(
+                    FreeCAD.Rotation(Vector(0, 1, 0), twist)))
 
-    def updateRib(self, obj,chord, posvec,direction, rotaxis, angle,item):
-        #(self, obj, posvec,rotaxis, angle,item):
-        #basebbox = obj.RootRib.Shape.BoundBox
-        #basepl = obj.RootRib.Placement
-        #print("makeRib nouvelle version")
-        bbox = CurvedShapes.boundbox_from_intersect(obj.Hullcurves, posvec, obj.Axis, self.doScaleXYZ)
-        if not bbox:
-              return None
-        x,y,z,scalex,scaley,scalez=scaleByBoundbox2(obj.Base.Shape, bbox, self.doScaleXYZsum)
-        obj.Ribs[item].Chord=scalex
-        #WingRib(_rib,"/Users/fredericnivoix/Library/Preferences/FreeCAD/Mod/AirPlaneDesign/wingribprofil/naca/naca2412.dat",False,0,scalex,0,0,0,0,0,0)
-        #ViewProviderWingRib(_rib.ViewObject)
-        obj.Ribs[item].Placement.Base.x=x
-        obj.Ribs[item].Placement.Base.y=y
-        obj.Ribs[item].Placement.Base.z=z
-        #return obj.Ribs[item]
+        if _rib.ViewObject:   # headless (freecadcmd): cosmetic provider only
+            ViewProviderWingRib(_rib.ViewObject)
+        return _rib
 
     def deleteAllRib(self, obj):
         #print("Delete a rib")
         for rib in obj.Ribs :
           FreeCAD.ActiveDocument.removeObject(rib.Label)
-        FreeCAD.ActiveDocument.removeObject("myObjectName")
 
     def wingpshape(self, obj) :
         # Only loft over sections OCCT survives: null/empty/sub-micron shapes
@@ -500,12 +519,6 @@ class WingPanel:
         ribs = []
         if update==True :
             FreeCAD.Console.PrintMessage("MakeRibs update ------------------------------------\n")
-            #for i in range(0,len(obj.Ribs)) :
-            #    direction=FreeCAD.Vector([0,0,0])
-            #    chord=obj.Ribs[i].Chord
-            ###    angle=obj.Ribs[i].Placement.Rotation.Angle
-                #self.updateRib(obj, obj.Ribs[i].Chord, obj.Ribs[i].Placement.Base,direction ,obj.Ribs[i].Placement.Rotation.Angle,i)
-                #self.updateRib(obj, chord, posvecrib,direction, rotaxis,angle,i)
             ribs=obj.Ribs
         else :
             FreeCAD.Console.PrintMessage("MakeRibs create ------------------------------------\n")
@@ -678,9 +691,13 @@ class WingPanel:
                                     FreeCAD.Console.PrintMessage("      scaley"+str(scaley)+ " \n")
                                     FreeCAD.Console.PrintMessage("      scalez"+str(scalez)+ " \n")
                                     chord=scalex
-                                    rib = self.createRib(obj,chord ,posvecrib, direction, rotaxis, angle)# posvec_leadingedge
-                                    FreeCAD.Console.PrintMessage("      Rib.Label         : "+str(rib.Label )+ "\n")
+                                    # f = span fraction inside the real rib window
+                                    # [pmin,pmax]: offsets/TE-trim must not skew the ramp
+                                    fspan = (plen - pmin) / (pmax - pmin) if pmax > pmin else 0.0
+                                    twist = float(obj.Twist) + float(obj.TipTwist) * fspan
+                                    rib = self.createRib(obj,chord ,posvecrib, direction, rotaxis, angle, twist)# posvec_leadingedge
                                     if rib :
+                                       FreeCAD.Console.PrintMessage("      Rib.Label         : "+str(rib.Label )+ "\n")
                                        ribs.append(rib)
                               else :
                                     FreeCAD.Console.PrintWarning(
@@ -690,9 +707,24 @@ class WingPanel:
 
         if len(ribs)>1 :
            FreeCAD.Console.PrintMessage("     Number of rib created : "+str(len(ribs))+"\n")
-           self.wingpshape(obj)
+           # the ribs are still Touched (null Shape) and recompute() inside
+           # execute() trips the recursion guard: build the shapes directly.
+           # generateNaca ignores positional args, so carry the Placement.
+           for _rib in ribs:
+               if _rib.Shape.isNull():
+                   from airPlaneAirFoilNaca import generateNaca
+                   _face, _coords = generateNaca(
+                       _rib.NacaProfil, _rib.NacaNbrPoint, _rib.finite_TE,
+                       True, float(_rib.Chord), 0, 0, 0, 0, 0, 0, 0,
+                       _rib.useSpline, _rib.splitSpline)
+                   _face.Placement = _rib.Placement
+                   _rib.Coordinates = _coords
+                   _rib.Shape = _face
+           # wingpshape lofts obj.Ribs: fresh ribs must be linked before the
+           # loft or it sees an empty schedule and refuses
            if update==False :
                obj.Ribs=ribs
+           self.wingpshape(obj)
 
         print("------------End of makeRibs function------------" )
 
@@ -701,6 +733,8 @@ class WingPanel:
 
         FreeCAD.Console.PrintMessage("  update  : "+str(update)+ "\n")
 
+        # restored proxies never ran __init__ (nor, for old-format docs, __setstate__)
+        self._adopt(prop)
         if not(self.obj.Ribs) :
             update=False
         else :
@@ -712,6 +746,7 @@ class WingPanel:
 
         self.doScaleXYZ = []
         self.doScaleXYZsum = [False, False, False]
+        sumbbox = None   # empty Hullcurves left this unbound for `if sumbbox`
         # Pour le bord d'attaque et le bord de fuite calcul de la BoundBox
         for h in prop.Hullcurves:
 
